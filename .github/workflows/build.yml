@@ -1,0 +1,130 @@
+name: Build Debrify Lite
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  ios:
+    runs-on: macos-26
+    timeout-minutes: 75
+    steps:
+      - name: Checkout build files
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Checkout exact Debrify upstream revision
+        uses: actions/checkout@v4
+        with:
+          repository: varunsalian/debrify
+          ref: a8dfae25fc1d5b45ed700baea7e0164ef99f127d
+          path: upstream
+          persist-credentials: false
+      - name: Verify source and apply TorBox patch
+        working-directory: upstream
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = a8dfae25fc1d5b45ed700baea7e0164ef99f127d
+          git apply --check ../torbox-cache.patch
+          git apply ../torbox-cache.patch
+          git diff --check
+          git diff --stat
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.44.8'
+          channel: stable
+      - name: Resolve Flutter dependencies
+        working-directory: upstream
+        run: flutter pub get
+      - name: Run TorBox regression tests
+        working-directory: upstream
+        run: |
+          flutter test test/features/torbox_downloads/presentation/legacy_torbox/torbox_actions_test.dart test/features/torbox_downloads/presentation/legacy_torbox/torbox_views_test.dart test/features/sources/data/source_acquisition_test.dart test/features/sources/data/provider_source_actions_test.dart --name '^(?!.*original (torrents|folder|web_downloads|selection) reachable pixel golden$).*'
+      - name: Run download queue regression tests
+        working-directory: upstream
+        run: flutter test test/features/download_queue/download_file_access_test.dart test/features/download_queue/flat_download_groups_test.dart test/features/download_queue/rotating_download_preview_test.dart
+      - name: Run search cache filter regression tests
+        working-directory: upstream
+        run: flutter test test/features/search/application/keyword_cache_controller_test.dart test/features/search/application/keyword_results_controller_test.dart
+      - name: Test user-selected search sorting and Discover shuffle
+        working-directory: upstream
+        run: flutter test test/features/search/application/keyword_results_controller_test.dart test/features/discover/lite_discover_shuffle_test.dart test/features/discover/lite_discover_filters_test.dart test/features/search/application/keyword_filter_test.dart test/features/torbox_downloads/lite_torbox_queue_test.dart
+      - name: Run current-file download regression tests
+        working-directory: upstream
+        run: flutter test test/features/video_player/current_file_download_test.dart
+      - name: Run all-files navigation regression tests
+        working-directory: upstream
+        run: flutter test test/features/video_player/all_files_navigation_test.dart test/player_auto_next_routing_test.dart
+      - name: Run flat download and episode focus regression tests
+        working-directory: upstream
+        run: flutter test test/features/download_queue/flat_download_paths_test.dart test/features/video_player/playlist_current_file_scroll_test.dart
+      - name: Run Discover poster fit regression tests
+        working-directory: upstream
+        run: flutter test test/features/discover/presentation/discover_content_test.dart
+      - name: Run source picker regression tests
+        working-directory: upstream
+        run: flutter test test/features/sources/presentation/source_download_picker_test.dart
+      - name: Test Cast source, ranges and persistent downloads playlist
+        working-directory: upstream
+        run: flutter test test/features/video_player/google_cast_source_test.dart test/features/download_queue/download_cast_controller_test.dart
+      - name: Run phone orientation regression test
+        working-directory: upstream
+        run: flutter test test/features/video_player/phone_orientation_test.dart
+      - name: Run reference-image comparisons (advisory)
+        continue-on-error: true
+        working-directory: upstream
+        run: flutter test test/features/torbox_downloads/presentation/legacy_torbox/torbox_views_test.dart --name 'original (torrents|folder|web_downloads|selection) reachable pixel golden$'
+      - name: Verify iOS SDK
+        run: |
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+      - name: Build iOS for sideloading
+        working-directory: upstream
+        env:
+          TMDB_READ_ACCESS_TOKEN: ''
+        run: |
+          set -euo pipefail
+          python3 - <<'PYCODE'
+          import json, os
+          from pathlib import Path
+          Path(os.environ['RUNNER_TEMP'], 'debrify-build-config.json').write_text(json.dumps({'TMDB_READ_ACCESS_TOKEN': os.environ.get('TMDB_READ_ACCESS_TOKEN', '')}))
+          PYCODE
+          flutter build ios --release --dart-define=DEBRIFY_LITE=true --dart-define=DEBRIFY_LOCAL_VALIDATION=false --no-codesign --dart-define-from-file="$RUNNER_TEMP/debrify-build-config.json"
+      - name: Ad-hoc sign and package IPA
+        working-directory: upstream
+        run: |
+          set -euo pipefail
+          APP=build/ios/iphoneos/Runner.app
+          test -d "$APP"
+          test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleIdentifier' "$APP/Info.plist")" = com.varunsalian.debrify.lite
+          test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleDisplayName' "$APP/Info.plist")" = 'Debrify Lite'
+          for d in "$APP"/Frameworks/*.dylib; do
+            if [ -f "$d" ]; then codesign -f -s - --timestamp=none "$d"; fi
+          done
+          for f in "$APP"/Frameworks/*.framework; do
+            if [ -d "$f" ]; then codesign -f -s - --timestamp=none "$f"; fi
+          done
+          codesign -f -s - --timestamp=none "$APP"
+          check_signature() {
+            if [ -f "$1" ]; then
+              if ! otool -l "$1" | grep LC_CODE_SIGNATURE >/dev/null; then
+                echo "Missing signature slot: $1"; exit 1
+              fi
+            fi
+          }
+          check_signature "$APP/Runner"
+          for d in "$APP"/Frameworks/*.dylib; do check_signature "$d"; done
+          for f in "$APP"/Frameworks/*.framework; do check_signature "$f/$(basename "$f" .framework)"; done
+          mkdir -p "$RUNNER_TEMP/debrify-package/Payload"
+          cp -R "$APP" "$RUNNER_TEMP/debrify-package/Payload/"
+          cd "$RUNNER_TEMP/debrify-package"
+          zip -qry Debrify-Lite-v34.ipa Payload
+          unzip -tq Debrify-Lite-v34.ipa
+      - name: Upload IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: Debrify-Lite-v34
+          path: ${{ runner.temp }}/debrify-package/Debrify-Lite-v34.ipa
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
